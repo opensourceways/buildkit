@@ -93,6 +93,23 @@ BuildKit also injects a generated CA certificate into common Linux trust bundle
 locations for the duration of the exec. This lets HTTPS requests using the
 system trust store pass through the BuildKit proxy.
 
+Toolchains that do not read the system trust store are handled by pointing their
+own CA variables at the bundle that was actually updated, so that pip, requests,
+git, curl and Node.js work without any change to the Dockerfile:
+
+```
+SSL_CERT_FILE
+CURL_CA_BUNDLE
+REQUESTS_CA_BUNDLE
+PIP_CERT
+GIT_SSL_CAINFO
+NODE_EXTRA_CA_CERTS
+```
+
+These variables are set only when a CA was actually injected, and an existing
+value in the container environment is never overwritten. They apply to the exec
+only and are not persisted into the image.
+
 ## Upstream proxies
 
 To use an upstream proxy, set `HTTP_PROXY` and/or `HTTPS_PROXY` in the

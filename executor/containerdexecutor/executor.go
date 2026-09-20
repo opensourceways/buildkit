@@ -196,11 +196,12 @@ func (w *containerdExecutor) Run(ctx context.Context, id string, root executor.M
 	defer namespace.Close()
 	if proxyNS, ok := namespace.(network.ProxyNamespace); ok {
 		meta.Env = executor.ReplaceEnv(meta.Env, proxyNS.ProxyEnv())
-		cleanProxyCA, err := executor.InjectProxyCA(details.rootfsPath, proxyNS.ProxyCACert())
+		bundlePath, cleanProxyCA, err := executor.InjectProxyCA(details.rootfsPath, proxyNS.ProxyCACert())
 		if err != nil {
 			return nil, err
 		}
 		defer cleanProxyCA()
+		meta.Env = executor.AppendEnvIfAbsent(meta.Env, executor.ProxyCAEnv(bundlePath)...)
 	}
 
 	spec, releaseSpec, err := w.createOCISpec(ctx, id, resolvConf, hostsFile, namespace, mounts, meta, details)

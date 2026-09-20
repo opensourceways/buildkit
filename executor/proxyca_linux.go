@@ -34,13 +34,18 @@ const maxCertBundleBytes = 10 << 20
 
 // InjectProxyCA appends caPEM to the rootfs trust bundle used by common Linux
 // TLS stacks and returns a cleanup that removes only the injected CA.
-func InjectProxyCA(rootfsPath string, caPEM []byte) (func() error, error) {
+//
+// The returned bundlePath is the in-container path of the bundle that was
+// picked, or empty when nothing was injected (no CA to inject or the rootfs
+// has none of the known bundles). Callers use it to point TLS toolchains that
+// do not read the system trust store at the bundle.
+func InjectProxyCA(rootfsPath string, caPEM []byte) (bundlePath string, cleanup func() error, err error) {
 	if len(caPEM) == 0 {
-		return func() error { return nil }, nil
+		return "", func() error { return nil }, nil
 	}
 	cert, err := firstCertificate(caPEM)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	certSum := sha256.Sum256(cert.Raw)
 
@@ -48,23 +53,23 @@ func InjectProxyCA(rootfsPath string, caPEM []byte) (func() error, error) {
 	for _, name := range linuxSystemCertFiles {
 		p, err := fs.RootPath(rootfsPath, name)
 		if err != nil {
-			return nil, errors.Wrapf(err, "failed to resolve certificate bundle %s", name)
+			return "", nil, errors.Wrapf(err, "failed to resolve certificate bundle %s", name)
 		}
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-			bundle = p
+			bundle, bundlePath = p, name
 			break
 		}
 	}
 	if bundle == "" {
-		return func() error { return nil }, nil
+		return "", func() error { return nil }, nil
 	}
 
 	original, st, err := readCertBundle(bundle)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if containsCertificate(original, certSum) {
-		return func() error { return nil }, nil
+		return bundlePath, func() error { return nil }, nil
 	}
 	next := append([]byte{}, original...)
 	if len(next) > 0 && next[len(next)-1] != '\n' {
@@ -77,10 +82,10 @@ func InjectProxyCA(rootfsPath string, caPEM []byte) (func() error, error) {
 	}
 	next = append(next, proxyCAEnd...)
 	if err := writeCertBundle(bundle, next, st); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 
-	return func() error {
+	return bundlePath, func() error {
 		current, st, err := readCertBundle(bundle)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {

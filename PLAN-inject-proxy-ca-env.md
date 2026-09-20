@@ -20,17 +20,46 @@
 | 6 | 只有两个调用点（均只在 `Run` 路径，不在 gateway `Exec` 路径） | `executor/runcexecutor/executor.go:281-287`、`executor/containerdexecutor/executor.go:197-204` |
 | 7 | **顺序可行**：runc 中 `meta.Env` 在 `:216` 设 proxy env，`InjectProxyCA` 在 `:282`，`oci.GenerateSpec(ctx, meta, ...)` 在 `:314` → 在 `:287` 之后追加 `meta.Env` 会被 spec 采纳 | `executor/runcexecutor/executor.go:216,282,314` |
 | 8 | containerd 中两者同块，`createOCISpec` 紧随其后 | `executor/containerdexecutor/executor.go:197-206` |
-| 9 | env 只进 `spec.Process.Env`，**不落盘、不进镜像层** → 无需"清理 env"，只有文件需要回滚 | `executor/runcexecutor/executor.go:521-523` |
-| 10 | `FilterProxyEnv` 白名单 `proxyEnvNames` 只含 8 个 proxy 变量；**新增的 CA 变量绝不能加进这个白名单**（原因见 §四.6） | `util/network/proxy.go:38-50`、`executor/runcexecutor/executor.go:498-501` |
+| 9 | env 只进 `spec.Process.Env`，**不落盘、不进镜像层** → 无需"清理 env"，只有文件需要回滚（机制详见 §二） | `executor/runcexecutor/executor.go:521-523` |
+| 10 | `FilterProxyEnv` 白名单 `proxyEnvNames` 只含 8 个 proxy 变量；**新增的 CA 变量绝不能加进这个白名单**（原因见 §五.6） | `util/network/proxy.go:38-50`、`executor/runcexecutor/executor.go:498-501` |
 | 11 | **gateway `Exec` 路径不注入 CA**（只做 proxy env 的 re-filter），两个 executor 都一样 | `executor/runcexecutor/executor.go:453-527`、`executor/containerdexecutor/executor.go:282,330-352` |
 | 12 | 已有集成测试断言 CA 进了 bundle、NetModeNone 不注入 | `client/policy_test.go:89-91` |
 | 13 | 文档已描述 CA 注入，需补 env 说明 | `docs/proxy.md:92-94` |
 
 ---
 
-## 二、设计决定
+## 二、机制说明：为什么 env 不需要"清理"
 
-### 2.1 注入的 6 个环境变量（用户指定，全部包含）
+`meta.Env` 是**每次 exec 现算的运行时状态**，其生命周期严格限定在单次 exec 之内：
+
+1. **起点**：`Run` 从 `executor.ProcessInfo.Meta` 取到 `meta`，
+   若是代理命名空间则先叠加 proxy env（`runcexecutor:216`）。
+2. **传递**：`oci.GenerateSpec(ctx, meta, ...)`（`runcexecutor:314`）把 `meta.Env` 写进本次生成的
+   OCI spec，最终落到 bundle 内 `config.json` 的 `spec.Process.Env`（`runcexecutor:521-523`）。
+3. **终点**：runc / containerd 按该 spec 启动进程；进程退出后，本次 exec 的 bundle 即被销毁。
+
+由此得到三条结论：
+
+- **只进 `config.json`，不进 rootfs**：`spec.Process.Env` 属于本次 exec 的 OCI 运行时配置，
+  不写入 rootfs 文件系统。
+- **不进最终镜像层**：镜像层来自 rootfs 快照的 diff。env 从未落到 rootfs，因此既不会被 commit，
+  也不会出现在导出的镜像里。
+- **无需回滚**：下一次 exec 会重新从 `ProcessInfo.Meta` 现算 `meta.Env`，上一次的注入不会残留。
+
+**对比：CA 文件注入必须回滚。**
+`InjectProxyCA` 直接改写 rootfs 内的 `/etc/ssl/certs/ca-certificates.crt` 等文件，
+这些改动**是 rootfs diff 的一部分**，不清理就会被 commit 进镜像层。
+所以 `cleanProxyCA` 是必需的（`runcexecutor:286`、`containerdexecutor:203`）。
+
+**结论：只有文件需要 `cleanProxyCA`，env 天然"用完即弃"。**
+这也正是本方案优于在 Dockerfile 里写 `ENV PIP_CERT=...` 的根本原因——
+后者会把路径固化进镜像层，而运行时该 CA 早已被回滚，属于埋雷。
+
+---
+
+## 三、设计决定
+
+### 3.1 注入的 6 个环境变量（用户指定，全部包含）
 
 取值统一为 **`InjectProxyCA` 实际命中的那个 bundle 的容器内路径**
 （例如 `/etc/ssl/certs/ca-certificates.crt`，RHEL 系则为 `/etc/pki/tls/certs/ca-bundle.crt`）。
@@ -46,7 +75,7 @@
 
 这 6 个变量的值都是**文件路径**（不是目录），因此同一个 bundle 路径可以通用。
 
-### 2.2 行为约定
+### 3.2 行为约定
 
 1. **只在真的注入了 CA 时设置**。bundle 路径为空（caPEM 为空 / 未找到 bundle）时，
    **一个变量都不设**——否则工具会因指向不存在的文件而直接报错，比不设更糟。
@@ -58,7 +87,7 @@
 
 ---
 
-## 三、实施步骤
+## 四、实施步骤
 
 ### 步骤 1 — `InjectProxyCA` 回传容器内路径
 
@@ -157,7 +186,7 @@ if proxyNS, ok := namespace.(network.ProxyNamespace); ok {
 
 ---
 
-## 四、边界与陷阱（必须遵守）
+## 五、边界与陷阱（必须遵守）
 
 1. **容器内路径 vs 宿主路径**：返回给 env 的必须是 `linuxSystemCertFiles` 中的 `name`，
    不是 `fs.RootPath` 的结果。
@@ -178,7 +207,7 @@ if proxyNS, ok := namespace.(network.ProxyNamespace); ok {
 
 ---
 
-## 五、范围外（已识别，需另行决定）
+## 六、范围外（已识别，需另行决定）
 
 **gateway `Exec` 路径没有 CA 注入。**
 两个 executor 的 `Exec`（`runcexecutor:453-527`、`containerdexecutor:282,330-352`）
@@ -196,7 +225,7 @@ bundle 中不再含代理 CA。
 
 ---
 
-## 六、验证
+## 七、验证
 
 ```bash
 go build ./...
@@ -208,7 +237,7 @@ go test -tags integration ./client -run TestIntegration/ProxyNetwork
 
 ---
 
-## 七、待确认（唯一剩余决策点）
+## 八、待确认（唯一剩余决策点）
 
 **用户已自设同名变量时，保留还是覆盖？**
 本计划默认 **保留**（`AppendEnvIfAbsent` 语义）。若希望强制覆盖为 BuildKit 的 bundle，

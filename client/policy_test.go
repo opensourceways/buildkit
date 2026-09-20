@@ -88,7 +88,11 @@ func testProxyNetworkNoRootless(t *testing.T, sb integration.Sandbox) {
 		Root().
 		Run(llb.Shlex(`sh -c 'grep "buildkit proxy CA begin" /etc/ssl/certs/ca-certificates.crt'`)).
 		Root().
-		Run(llb.Shlex(`sh -c '! grep "buildkit proxy CA begin" /etc/ssl/certs/ca-certificates.crt'`), llb.Network(llb.NetModeNone))
+		Run(llb.Shlex(`sh -c 'for v in SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE PIP_CERT GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS; do env | grep -qx "$v=/etc/ssl/certs/ca-certificates.crt" || exit 1; done'`)).
+		Root().
+		Run(llb.Shlex(`sh -c '! grep "buildkit proxy CA begin" /etc/ssl/certs/ca-certificates.crt'`), llb.Network(llb.NetModeNone)).
+		Root().
+		Run(llb.Shlex(`sh -c 'for v in SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE PIP_CERT GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS; do env | grep -q "^$v=" && exit 1; done; true'`), llb.Network(llb.NetModeNone))
 
 	def, err := st.Marshal(ctx)
 	require.NoError(t, err)

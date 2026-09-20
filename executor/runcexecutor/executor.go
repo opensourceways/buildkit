@@ -279,11 +279,12 @@ func (w *runcExecutor) Run(ctx context.Context, id string, root executor.Mount, 
 
 	defer executor.MountStubsCleaner(context.WithoutCancel(ctx), rootFSPath, mounts, meta.RemoveMountStubsRecursive)()
 	if proxyNS, ok := namespace.(network.ProxyNamespace); ok {
-		cleanProxyCA, err := executor.InjectProxyCA(rootFSPath, proxyNS.ProxyCACert())
+		bundlePath, cleanProxyCA, err := executor.InjectProxyCA(rootFSPath, proxyNS.ProxyCACert())
 		if err != nil {
 			return nil, err
 		}
 		defer cleanProxyCA()
+		meta.Env = executor.AppendEnvIfAbsent(meta.Env, executor.ProxyCAEnv(bundlePath)...)
 	}
 
 	uid, gid, sgids, err := oci.GetUser(rootFSPath, meta.User)

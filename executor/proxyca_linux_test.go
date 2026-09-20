@@ -30,8 +30,9 @@ func TestInjectProxyCACleanupPreservesContainerChanges(t *testing.T) {
 	require.NoError(t, root.WriteFile(bundle, original, 0o644))
 
 	caPEM := testCertPEM(t)
-	cleanup, err := InjectProxyCA(rootfs, caPEM)
+	bundlePath, cleanup, err := InjectProxyCA(rootfs, caPEM)
 	require.NoError(t, err)
+	require.Equal(t, "/etc/ssl/certs/ca-certificates.crt", bundlePath)
 
 	dt, err := root.ReadFile(bundle)
 	require.NoError(t, err)
@@ -45,6 +46,61 @@ func TestInjectProxyCACleanupPreservesContainerChanges(t *testing.T) {
 	require.NotContains(t, string(dt), string(caPEM))
 	require.Contains(t, string(dt), string(original))
 	require.Contains(t, string(dt), "container change\n")
+}
+
+func TestInjectProxyCANoBundle(t *testing.T) {
+	rootfs := t.TempDir()
+
+	bundlePath, cleanup, err := InjectProxyCA(rootfs, testCertPEM(t))
+	require.NoError(t, err)
+	require.Empty(t, bundlePath)
+	require.NoError(t, cleanup())
+}
+
+func TestInjectProxyCAAlreadyPresent(t *testing.T) {
+	rootfs := t.TempDir()
+	root, err := os.OpenRoot(rootfs)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, root.Close())
+	})
+	const bundle = "etc/ssl/certs/ca-certificates.crt"
+	require.NoError(t, root.MkdirAll(filepath.Dir(bundle), 0o755))
+
+	caPEM := testCertPEM(t)
+	original := append([]byte("original bundle\n"), caPEM...)
+	require.NoError(t, root.WriteFile(bundle, original, 0o644))
+
+	bundlePath, cleanup, err := InjectProxyCA(rootfs, caPEM)
+	require.NoError(t, err)
+	require.Equal(t, "/etc/ssl/certs/ca-certificates.crt", bundlePath)
+
+	// cleanup must be a no-op so that a pre-existing CA is not removed.
+	require.NoError(t, cleanup())
+	dt, err := root.ReadFile(bundle)
+	require.NoError(t, err)
+	require.Equal(t, original, dt)
+}
+
+func TestProxyCAEnv(t *testing.T) {
+	require.Nil(t, ProxyCAEnv(""))
+	require.Equal(t, []string{
+		"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+		"CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
+		"REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
+		"PIP_CERT=/etc/ssl/certs/ca-certificates.crt",
+		"GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
+		"NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+	}, ProxyCAEnv("/etc/ssl/certs/ca-certificates.crt"))
+}
+
+func TestAppendEnvIfAbsent(t *testing.T) {
+	env := []string{"PATH=/usr/bin", "PIP_CERT=/custom/ca.pem"}
+	out := AppendEnvIfAbsent(env, ProxyCAEnv("/etc/ssl/certs/ca-certificates.crt")...)
+	require.Contains(t, out, "PIP_CERT=/custom/ca.pem")
+	require.NotContains(t, out, "PIP_CERT=/etc/ssl/certs/ca-certificates.crt")
+	require.Contains(t, out, "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt")
+	require.Len(t, out, len(env)+5)
 }
 
 func testCertPEM(t *testing.T) []byte {
