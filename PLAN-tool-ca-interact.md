@@ -3,7 +3,9 @@
 - 分支：`v0.33.0-inject-env`（基点 = tag `v0.33.0`）
 - 状态：
   - **第一部分（CA 环境变量注入）：已实现**，commit `fefcda0e4`，镜像 `v0.33.0-ie` 已构建推送
-  - **第二部分（anchor 双写 + symlink 保持）：已设计，待实现**（由 openEuler CI 实测故障驱动）
+  - **第二部分（anchor 双写）：已实现**（由 openEuler CI 实测故障驱动）
+  - **symlink 保持：经核实无需额外代码** —— `fs.RootPath` 已天然解析 symlink
+    并限制在 rootfs 内（见 §1.4 修正），以单测锁定该行为
 - 目标：梳理用户工具链与 BuildKit 注入的代理 CA 之间的全部交互路径，
   修复「工具不读系统 trust bundle」与「exec 内再生成抹除 CA」两类故障，
   全程不修改用户 Dockerfile。
@@ -56,11 +58,19 @@ env 只进 `spec.Process.Env`，不落 rootfs、不进镜像层、无需清理�
 `apt-get install curl`、`apk add git` 都可能顺手升级 ca-certificates 然后抹掉 CA。
 这不是 edge case，是 `RUN 包管理器操作 && 后续 HTTPS` 的通病。
 
-### 1.4 交互缺陷 B：`os.Rename` 破坏 symlink
+### 1.4 修正：symlink 其实是安全的（初始假设有误）
 
-`writeCertBundle`（`proxyca_linux.go:201-226`）用 `os.Rename(tmp, path)`，
-而 `rename(2)` **替换 symlink 本身**。RHEL 系 / Arch / SUSE 的命中文件都是 symlink，
-注入后变成普通文件，cleanup 回写后也不会恢复 —— rootfs 结构被永久改变。
+最初判断「`os.Rename` 会替换 symlink 本身，注入把 `ca-bundle.crt` 变普通文件」——
+**读 vendored 源码后证实是误判**：
+
+`fs.RootPath`（`vendor/github.com/containerd/continuity/fs/path.go:223-245`）
+不是纯 lexical join，而是通过 `walkLinks` **逐段解析 symlink 并限制在 rootfs 内**。
+因此选择循环拿到的 `bundle` 永远已经是解析后的真实目标文件（普通文件），
+`writeCertBundle` 的 rename 作用在目标上，symlink 本身从未被触碰。
+
+- RHEL 系 `ca-bundle.crt -> ../ca-trust/extracted/pem/tls-ca-bundle.pem`（相对链接）：
+  注入写进 extracted bundle，链接原样保留
+- 该行为由 `TestInjectProxyCASymlinkPreserved` 单测锁定（相对路径 symlink 场景）
 
 ---
 
@@ -124,8 +134,8 @@ env 只进 `spec.Process.Env`，不落 rootfs、不进镜像层、无需清理�
 2. anchor 兜底（新增）：仅当对应目录存在时，写 CA 到 anchor 候选路径
    - 文件名固定：buildkit-proxy-ca.crt（Debian/Alpine 要求 .crt 扩展名）
    - 命中多个目录时全部写入（Debian/Alpine 同路径，RHEL 系最多一个）
-3. symlink 处理：写 bundle 前先 os.Lstat，是 symlink 就解析到真实目标文件再写，
-   不再 rename 覆盖 symlink 路径
+3. symlink：无需处理 —— fs.RootPath 的 walkLinks 已把命中路径解析为真实目标
+   （见 §1.4 修正），写入天然不触碰链接本身
 ```
 
 exec 内跑 `update-ca-trust extract` / `update-ca-certificates` 时，
@@ -247,15 +257,12 @@ const proxyAnchorFileName = "buildkit-proxy-ca.crt"
 目录存在则写入 `buildkit-proxy-ca.crt`（内容为 caPEM）。
 记录全部已写的 anchor 宿主路径，供 cleanup 使用。
 
-### 步骤 2 — symlink 保持
+### 步骤 2 — symlink 保持（经核实无需实现）
 
-写 bundle 前 `os.Lstat`：
-
-- 是 symlink → `filepath.EvalSymlinks` 解析到真实目标，对目标文件做注入与回滚；
-  cleanup 无需恢复（symlink 从未被触碰）
-- 不是 symlink → 现状路径
-
-`linuxSystemCertFiles` 中三个已知 symlink 场景（RHEL / Arch / SUSE）由该逻辑统一覆盖。
+`fs.RootPath` 的 `walkLinks` 已逐段解析 symlink 并限制在 rootfs 内，
+注入与回滚永远作用于真实目标文件，链接本身不被触碰（见 §1.4 修正）。
+该行为由 `TestInjectProxyCASymlinkPreserved` 单测锁定
+（RHEL 布局：相对路径 symlink `ca-bundle.crt -> ../../../ca-trust/...`）。
 
 ### 步骤 3 — cleanup 扩展
 

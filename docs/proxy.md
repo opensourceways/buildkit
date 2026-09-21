@@ -110,6 +110,16 @@ These variables are set only when a CA was actually injected, and an existing
 value in the container environment is never overwritten. They apply to the exec
 only and are not persisted into the image.
 
+The CA is also written into the trust anchor directories that exist in the
+container, such as `/usr/local/share/ca-certificates` on Debian-based images or
+`/etc/pki/ca-trust/source/anchors` on RHEL-based images. Trust store
+regenerations, including those triggered by upgrading the `ca-certificates`
+package with `apt`, `yum`, `apk` or `pacman`, scan these directories and pick
+the CA back up, so HTTPS keeps working for the rest of the exec. Bundle paths
+that are symbolic links are resolved to their targets and the links themselves
+are preserved. The bundle injection and the anchor files are both removed when
+the exec completes.
+
 ## Upstream proxies
 
 To use an upstream proxy, set `HTTP_PROXY` and/or `HTTPS_PROXY` in the
