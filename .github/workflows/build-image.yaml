@@ -1,0 +1,83 @@
+name: Build & Push buildkit images
+
+# 手动触发：构建 rootful（buildkit-linux）与 rootless 两个目标的多架构镜像并推送 SWR。
+# 不在 push 时自动跑，也不创建 git tag。
+# SWR 不接受 OCI image index，多架构必须输出 Docker v2 manifest list
+# （outputs 里的 oci-mediatypes=false，同时关闭 provenance/sbom）。
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: '基础镜像 tag（默认 <branch>-<shortsha>；rootless 追加 -rootless）'
+        type: string
+        required: false
+
+env:
+  REGISTRY: swr.cn-southwest-2.myhuaweicloud.com
+  IMAGE_NAME: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/moby/buildkit
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: dind-builder
+    outputs:
+      image_tag: ${{ steps.r.outputs.image_tag }}
+    steps:
+      - id: r
+        run: |
+          set -euo pipefail
+          it="${{ inputs.image_tag }}"
+          if [ -z "$it" ]; then
+            short=$(printf '%s' "$GITHUB_SHA" | cut -c1-6)
+            branch=$(printf '%s' "${GITHUB_REF_NAME}" | sed -E 's#[^A-Za-z0-9_.-]#-#g')
+            it="${branch}-${short}"
+          fi
+          # 预留 -rootless 后缀（9 字符），总长不超过 128
+          it="${it:0:119}"
+          echo "image_tag=${it}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${it}"
+
+  build:
+    needs: resolve
+    runs-on: dind-builder
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: buildkit-linux
+            tag_suffix: ''
+          - target: rootless
+            tag_suffix: '-rootless'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to SWR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.SWR_USERNAME }}
+          password: ${{ secrets.SWR_PASSWORD }}
+
+      - name: Build and push ${{ matrix.target }} (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          # 版本号来自 git tag/commit，需保留 .git 目录
+          build-args: BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
+          outputs: type=registry,oci-mediatypes=false
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE_NAME }}:${{ needs.resolve.outputs.image_tag }}${{ matrix.tag_suffix }}
+          cache-from: type=gha,scope=buildkit-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=buildkit-${{ matrix.target }}
