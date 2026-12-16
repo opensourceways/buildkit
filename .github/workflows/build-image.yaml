@@ -1,0 +1,139 @@
+name: Build & Push buildkit images
+
+# 手动触发：构建 rootful（buildkit-linux）与 rootless 两个目标的多架构镜像并推送 SWR。
+# 不自动跑、不打 git tag。
+#
+# 跑在 GitHub 托管的 ubuntu-latest（public 仓库免费）：4 vCPU / 16 GB / 14 GB SSD，
+# 自带 docker + buildx，不依赖 org 的 self-hosted runner，也不依赖集群内网。
+# 前置条件：仓库 secrets 需配置 SWR_USERNAME / SWR_PASSWORD。
+#
+# 可以构建任意 ref：workflow_dispatch 的 ref 只能是仓库里已存在的分支/tag，
+# 裸 SHA、refs/pull/<n>/head、refs/pull/<n>/merge 都会 422 No ref found。
+# 需要构建 PR 的 merge commit 时，用 master 触发并把目标 ref 传给 ref 输入：
+#   gh workflow run build-image.yaml -R opensourceways/buildkit --ref master \
+#     -f ref=refs/pull/3/merge -f image_tag=pr3-560a570
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要构建的 ref（分支/tag/commit SHA/refs/pull/<n>/merge）；默认 v0.33.0-ca-inject'
+        type: string
+        required: false
+        default: v0.33.0-ca-inject
+      image_tag:
+        description: '基础镜像 tag（默认 <ref>-<shortsha>；rootless 追加 -rootless）'
+        type: string
+        required: false
+
+env:
+  REGISTRY: swr.cn-southwest-2.myhuaweicloud.com
+  IMAGE_NAME: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/moby/buildkit
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-image-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: buildkit-linux
+            tag_suffix: ''
+          - target: rootless
+            tag_suffix: '-rootless'
+    steps:
+      # ref 优先取输入，留空用触发 commit；fetch-depth: 0 保证非分支 ref
+      # 也能取到完整对象，同时满足 buildkit 的 git describe 版本号。
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve image tag
+        id: r
+        run: |
+          set -euo pipefail
+          # 用实际 checkout 出来的 commit，而不是触发分支的 SHA
+          sha=$(git rev-parse HEAD)
+          ref="${{ inputs.ref }}"
+          if [ -z "$ref" ]; then ref="${GITHUB_REF_NAME}"; fi
+          case "$ref" in
+            refs/pull/*)
+              name=$(printf '%s' "$ref" | sed -E 's#^refs/pull/([0-9]+)/(head|merge)$#pr\1-\2#') ;;
+            refs/heads/*|refs/tags/*)
+              name=${ref#refs/heads/}; name=${name#refs/tags/} ;;
+            *) name="$ref" ;;
+          esac
+          it="${{ inputs.image_tag }}"
+          if [ -z "$it" ]; then
+            short=$(printf '%s' "$sha" | cut -c1-6)
+            if printf '%s' "$name" | grep -qE '^[0-9a-fA-F]{7,40}$'; then
+              # 直接传裸 SHA 时前缀用 sha，避免 tag 里出现 40 位十六进制
+              branch="sha"
+            else
+              branch=$(printf '%s' "$name" | sed -E 's#[^A-Za-z0-9_.-]#-#g')
+            fi
+            it="${branch}-${short}"
+          fi
+          # 预留 -rootless 后缀（9 字符），总长不超过 128
+          it="${it:0:119}"
+          echo "commit=${sha}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${it}" >> "$GITHUB_OUTPUT"
+
+      # 多架构：arm64 走 QEMU 模拟
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to SWR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.SWR_USERNAME }}
+          password: ${{ secrets.SWR_PASSWORD }}
+
+      - name: Build and push ${{ matrix.target }} (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          # 版本号来自 git tag/commit，需保留 .git 目录
+          build-args: BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
+          # SWR 不接受 OCI image index，多架构必须输出 Docker v2 manifest list
+          outputs: type=registry,oci-mediatypes=false
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}${{ matrix.tag_suffix }}
+          cache-from: type=gha,scope=buildkit-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=buildkit-${{ matrix.target }}
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          image="${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}${{ matrix.tag_suffix }}"
+          docker pull --platform linux/amd64 "$image"
+          docker run --rm --platform linux/amd64 \
+            --entrypoint /usr/bin/buildkitd "$image" --version
+          # 确认构建出来的是带 --proxy-network 的 ca-inject 分支镜像
+          docker run --rm --platform linux/amd64 \
+            --entrypoint /usr/bin/buildkitd "$image" --help 2>&1 \
+            | grep -F -- '--proxy-network'
+
+      - name: Summary
+        run: |
+          echo "== 产物" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "commit: ${{ steps.r.outputs.commit }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "target: ${{ matrix.target }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "image:  ${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}${{ matrix.tag_suffix }}" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}${{ matrix.tag_suffix }}" >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
