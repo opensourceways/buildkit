@@ -7,6 +7,11 @@ name: Build & Push buildkit images
 on:
   workflow_dispatch:
     inputs:
+      source_ref:
+        description: '构建的源 ref（分支/tag/commit，默认 v0.33.0-ca-inject）'
+        type: string
+        required: false
+        default: v0.33.0-ca-inject
       image_tag:
         description: '基础镜像 tag（默认 <branch>-<shortsha>；rootless 追加 -rootless）'
         type: string
@@ -29,13 +34,20 @@ jobs:
     outputs:
       image_tag: ${{ steps.r.outputs.image_tag }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
       - id: r
         run: |
           set -euo pipefail
+          sha=$(git rev-parse HEAD)
           it="${{ inputs.image_tag }}"
           if [ -z "$it" ]; then
-            short=$(printf '%s' "$GITHUB_SHA" | cut -c1-6)
-            branch=$(printf '%s' "${GITHUB_REF_NAME}" | sed -E 's#[^A-Za-z0-9_.-]#-#g')
+            short=$(printf '%s' "$sha" | cut -c1-6)
+            branch=$(printf '%s' "${{ inputs.source_ref }}" | sed -E 's#[^A-Za-z0-9_.-]#-#g')
             it="${branch}-${short}"
           fi
           # 预留 -rootless 后缀（9 字符），总长不超过 128
@@ -57,6 +69,11 @@ jobs:
             tag_suffix: '-rootless'
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
+          # 版本号来自 git tag/commit（git describe），需要完整历史和 tag
+          fetch-depth: 0
+          persist-credentials: false
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
